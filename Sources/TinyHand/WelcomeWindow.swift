@@ -42,7 +42,7 @@ final class WelcomeWindow: NSObject {
     }
 
     private var granted: Bool {
-        AXIsProcessTrusted() && !simulateUntrusted
+        ClickAccess.catcher != nil && !simulateUntrusted
     }
 
     private func refresh() {

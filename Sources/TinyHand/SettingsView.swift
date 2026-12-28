@@ -401,7 +401,7 @@ private struct GeneralPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
-            if !AXIsProcessTrusted() {
+            if ClickAccess.catcher == nil {
                 Card(title: "Permission") {
                     Row("Accessibility", detail: "Needed so clicks become taps and you can draw.") {
                         PillButton(title: "Open Settings") {

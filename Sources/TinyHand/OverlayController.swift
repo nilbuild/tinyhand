@@ -2,9 +2,24 @@ import AppKit
 import Carbon.HIToolbox
 
 final class OverlayController {
-    private final class OverlayWindow: NSWindow {
+    // A non-activating panel, so a tap it catches doesn't take focus from the app underneath.
+    private final class OverlayWindow: NSPanel {
+        var onMouse: ((NSEvent) -> Void)?
+
         override var canBecomeKey: Bool { false }
         override var canBecomeMain: Bool { false }
+
+        override func sendEvent(_ event: NSEvent) {
+            switch event.type {
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown,
+                 .leftMouseUp, .rightMouseUp, .otherMouseUp,
+                 .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                 .scrollWheel:
+                onMouse?(event)
+            default:
+                super.sendEvent(event)
+            }
+        }
     }
 
     private let window: OverlayWindow
@@ -44,12 +59,18 @@ final class OverlayController {
 
     private(set) var isActive = false
     private var activity: NSObjectProtocol?
+    private var catcher: ClickCatcher?
+    private var passedClickMonitor: Any?
+    private var wheelYieldUntil = Date.distantPast
+    private var shiftPoll: Timer?
+    private var polledFlags: NSEvent.ModifierFlags = []
     private var shiftMonitors: [Any] = []
     private var shiftDownAt: Date?
     private var shiftDownInputs: UInt32 = 0
     private var lastShiftTap = Date.distantPast
     private var lastShiftTapInputs: UInt32 = 0
 
+    private static let scrollYield: TimeInterval = 0.15
     private static let shiftTapMax: TimeInterval = 0.3
     private static let shiftDoubleMax: TimeInterval = 0.35
     var onActiveChanged: (() -> Void)?
@@ -59,18 +80,22 @@ final class OverlayController {
         let frame = (NSScreen.main ?? NSScreen.screens.first).map { $0.frame }
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
 
-        window = OverlayWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window = OverlayWindow(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
+        window.hidesOnDeactivate = false
         window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 2)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
         armView = ArmView(frame: NSRect(origin: .zero, size: frame.size))
         window.contentView = armView
 
+        window.onMouse = { [weak self] event in
+            self?.windowCaught(event)
+        }
         inputTap.onMouseDown = { [weak self] in
             guard let self = self else {
                 return
@@ -178,13 +203,18 @@ final class OverlayController {
     var extraPassThrough: (() -> [CGRect])?
 
     func suspendInput(_ suspended: Bool) {
-        guard isActive, inputTap.isInstalled else {
+        guard isActive, let catcher = catcher else {
             return
         }
         ownMenuOpen = suspended
-        inputTap.setActive(!suspended)
+        if catcher == .tap {
+            inputTap.setActive(!suspended)
+        }
         if let screen = currentScreen() {
             updateZones(mouse: NSEvent.mouseLocation, screen: screen)
+        }
+        if catcher == .window {
+            updateWindowCatching()
         }
     }
 
@@ -236,8 +266,88 @@ final class OverlayController {
         isActive && inputTap.clickThrough
     }
 
+    // The overlay covers everything, so it steps aside wherever a click is meant to get through.
+    private func updateWindowCatching() {
+        // Never switch halfway through a press, or a drag would change hands.
+        guard NSEvent.pressedMouseButtons == 0 else {
+            return
+        }
+        let mouse = OverlayController.cgPoint(NSEvent.mouseLocation)
+        let yields = interactHeld || inputTap.clickThrough || ownMenuOpen || Date() < wheelYieldUntil
+            || inputTap.passThroughRects.contains { $0.contains(mouse) }
+        if window.ignoresMouseEvents != yields {
+            window.ignoresMouseEvents = yields
+        }
+    }
+
+    private func windowCaughtScroll(_ event: NSEvent) {
+        // Passing a scroll on would need permission, so the overlay gets out of its way instead.
+        // A trackpad gesture stays with the window it started on, so only a wheel gets anything from stepping aside.
+        guard event.phase.isEmpty, event.momentumPhase.isEmpty else {
+            return
+        }
+        wheelYieldUntil = Date().addingTimeInterval(OverlayController.scrollYield)
+        wake()
+        updateWindowCatching()
+    }
+
+    private func windowCaught(_ event: NSEvent) {
+        guard isActive, catcher == .window else {
+            return
+        }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            inputTap.onMouseDown?()
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            inputTap.onMouseUp?()
+        case .leftMouseDragged:
+            inputTap.onLeftDragged?()
+        case .scrollWheel:
+            windowCaughtScroll(event)
+        default:
+            break
+        }
+    }
+
+    // Sees only clicks that went to other apps: the ones the overlay stepped aside for.
+    private func installPassedClickMonitor() {
+        guard passedClickMonitor == nil else {
+            return
+        }
+        let events: NSEvent.EventTypeMask = [
+            .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,
+        ]
+        passedClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] event in
+            guard let self = self else {
+                return
+            }
+            switch event.type {
+            case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+                if self.interactHeld || self.inputTap.clickThrough {
+                    self.inputTap.onInteractDown?()
+                } else {
+                    self.inputTap.onPassThroughPress?(OverlayController.cgPoint(NSEvent.mouseLocation))
+                }
+            default:
+                if self.armView.held {
+                    self.inputTap.onInteractUp?()
+                }
+            }
+        }
+    }
+
     private func installShiftMonitors() {
-        guard shiftMonitors.isEmpty else {
+        guard shiftMonitors.isEmpty, shiftPoll == nil else {
+            return
+        }
+        if catcher == .window {
+            // Watching the keyboard in other apps needs permission; reading the modifier state doesn't.
+            polledFlags = []
+            let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                self?.pollShift()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            shiftPoll = t
             return
         }
         if let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
@@ -253,7 +363,20 @@ final class OverlayController {
         }
     }
 
+    private func pollShift() {
+        let raw = CGEventSource.flagsState(.hidSystemState).rawValue
+        let flags = NSEvent.ModifierFlags(rawValue: UInt(raw)).intersection([.shift, .control, .option, .command])
+        guard flags != polledFlags else {
+            return
+        }
+        polledFlags = flags
+        wake()
+        shiftChanged(flags)
+    }
+
     private func removeShiftMonitors() {
+        shiftPoll?.invalidate()
+        shiftPoll = nil
         shiftMonitors.forEach(NSEvent.removeMonitor)
         shiftMonitors = []
         shiftDownAt = nil
@@ -353,6 +476,8 @@ final class OverlayController {
         toolbar.center(of: style)
     }
 
+    var windowNumber: Int { window.windowNumber }
+
     var inkStrokes: Int { armView.ink.layer.sublayers?.count ?? 0 }
 
     var debugState: String {
@@ -400,14 +525,18 @@ final class OverlayController {
         activate()
     }
 
+    /// Lets a test pick the catcher whatever the permission is.
+    var forcedCatcher: ClickCatcher?
+
     static let hintShownKey = "firstRunHintShown"
 
     @discardableResult
     func activate() -> Bool {
         guard !isActive else {
-            return inputTap.isInstalled
+            return catcher != nil
         }
-        guard AXIsProcessTrusted() else {
+        catcher = forcedCatcher ?? ClickAccess.catcher
+        guard catcher != nil else {
             Log.write("activate skipped: not trusted")
             onNeedsPermission?()
             return false
@@ -425,12 +554,19 @@ final class OverlayController {
 
         activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .latencyCritical], reason: "TinyHand pointer is on")
-        let installed = inputTap.install()
+        if catcher == .tap && !inputTap.install() {
+            catcher = nil
+        }
+        let installed = catcher != nil
         inputTap.interactKey = Preferences.interactKey.cgFlags
         inputTap.clickThrough = false
         installShiftMonitors()
-        inputTap.setActive(installed)
-        Log.write("activate trusted=\(AXIsProcessTrusted()) tapInstalled=\(installed)")
+        inputTap.setActive(catcher == .tap)
+        if catcher == .window {
+            installPassedClickMonitor()
+            updateWindowCatching()
+        }
+        Log.write("activate trusted=\(AXIsProcessTrusted()) allApps=\(ClickAccess.controlsAllApps) catcher=\(catcher.map { "\($0)" } ?? "none")")
 
         if let screen = currentScreen() {
             toolbar.place(on: screen)
@@ -471,6 +607,10 @@ final class OverlayController {
         timerInterval = 0
         removeIdleMonitors()
         removeShiftMonitors()
+        if let monitor = passedClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            passedClickMonitor = nil
+        }
         inputTap.setActive(false)
         inputTap.clickThrough = false
         if let a = activity {
@@ -496,7 +636,7 @@ final class OverlayController {
     private func updateZones(mouse: CGPoint, screen: NSScreen) {
         let f = toolbar.frame
         let near = f.insetBy(dx: -80, dy: 0).union(f.offsetBy(dx: 0, dy: 90)).insetBy(dx: 0, dy: -10).contains(mouse)
-        let needsPermission = !inputTap.isInstalled
+        let needsPermission = catcher == nil
         let drawing = armView.ink.isDrawing
         toolbar.setRevealed(needsPermission || (Preferences.showToolbar && !drawing && (near || Date() < revealUntil)))
 
@@ -606,13 +746,14 @@ final class OverlayController {
     }
 
     private func checkPermission() {
-        guard !inputTap.isInstalled, Date().timeIntervalSince(lastPermissionCheck) > 1 else {
+        guard catcher == nil, Date().timeIntervalSince(lastPermissionCheck) > 1 else {
             return
         }
         lastPermissionCheck = Date()
-        guard AXIsProcessTrusted(), inputTap.install() else {
+        guard ClickAccess.catcher == .tap, inputTap.install() else {
             return
         }
+        catcher = .tap
         Log.write("permission granted while running; tap installed")
         inputTap.setActive(true)
         toolbar.setNeedsPermission(false)
@@ -713,7 +854,9 @@ final class OverlayController {
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
             .leftMouseDown, .rightMouseDown, .otherMouseDown, .flagsChanged,
         ]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: events, handler: { [weak self] _ in
+        // Without permission the modifier keys are polled instead, see pollShift.
+        let elsewhere = catcher == .window ? events.subtracting(.flagsChanged) : events
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: elsewhere, handler: { [weak self] _ in
             self?.wake()
         }) {
             idleMonitors.append(global)
@@ -753,13 +896,21 @@ final class OverlayController {
         if mouse != lastMouse {
             lastMouse = mouse
             stillSince = Date()
+            if catcher == .window {
+                wake()
+            }
         }
 
         updateZones(mouse: mouse, screen: screen)
-        let overDock = DockArea.contains(OverlayController.cgPoint(mouse))
-        let catchMouse = overDock && inputTap.isInstalled && !normalCursor && !interactHeld && !inputTap.clickThrough
-        if window.ignoresMouseEvents == catchMouse {
-            window.ignoresMouseEvents = !catchMouse
+        // Finding the Dock needs permission, and the overlay already covers it when it catches clicks.
+        let overDock = catcher != .window && DockArea.contains(OverlayController.cgPoint(mouse))
+        if catcher == .window {
+            updateWindowCatching()
+        } else {
+            let catchMouse = overDock && inputTap.isInstalled && !normalCursor && !interactHeld && !inputTap.clickThrough
+            if window.ignoresMouseEvents == catchMouse {
+                window.ignoresMouseEvents = !catchMouse
+            }
         }
         let urgent = interactHeld || menuHover || Date() < guardCursorUntil
         if !normalCursor {
@@ -770,7 +921,7 @@ final class OverlayController {
         let local = CGPoint(x: mouse.x - screen.frame.origin.x, y: mouse.y - screen.frame.origin.y)
         armView.aim(cursor: local)
         guard downPoint != nil else {
-            let busy = overDock || (!normalCursor && urgent) || CursorHider.isSettling
+            let busy = overDock || Date() < wheelYieldUntil || (!normalCursor && urgent) || CursorHider.isSettling
             updatePace(busy: busy)
             return
         }

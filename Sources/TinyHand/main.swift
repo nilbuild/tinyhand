@@ -12,7 +12,7 @@ if let idx = CommandLine.arguments.firstIndex(of: "--ax-status") {
     let mask: CGEventMask = 1 << CGEventType.leftMouseDown.rawValue
     let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, _, e, _ in Unmanaged.passUnretained(e) }, userInfo: nil)
-    let text = "trusted=\(AXIsProcessTrusted()) tap=\(tap != nil) bundle=\(Bundle.main.bundlePath)\n"
+    let text = "trusted=\(AXIsProcessTrusted()) allApps=\(ClickAccess.controlsAllApps) tap=\(tap != nil) bundle=\(Bundle.main.bundlePath)\n"
     try? text.write(toFile: out, atomically: true, encoding: .utf8)
     exit(0)
 }
@@ -88,6 +88,10 @@ if let idx = CommandLine.arguments.firstIndex(of: "--make-hand"), CommandLine.ar
 if CommandLine.arguments.contains("--e2e-test") {
     E2ETest.run()
     exit(0)
+}
+
+if CommandLine.arguments.contains("--catch-test") {
+    exit(CatchTest.run() ? 0 : 1)
 }
 
 if CommandLine.arguments.contains("--click-test") {
