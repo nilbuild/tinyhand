@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = editingMenu()
         HandAsset.preloadThumbnails(PointerStyle.allCases.compactMap(\.assetName))
-        Log.write("launch \(Bundle.main.bundlePath) trusted=\(AXIsProcessTrusted())")
+        Log.write("launch \(Bundle.main.bundlePath) trusted=\(AXIsProcessTrusted()) allApps=\(ClickAccess.controlsAllApps)")
         CursorHider.enableBackgroundHiding()
         overlay.onActiveChanged = { [weak self] in
             self?.updateIcon()
@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         welcome.onTryIt = { [weak self] in
             self?.overlay.activate()
         }
-        if !UserDefaults.standard.bool(forKey: WelcomeWindow.shownKey) || !AXIsProcessTrusted() {
+        if !UserDefaults.standard.bool(forKey: WelcomeWindow.shownKey) || ClickAccess.catcher == nil {
             welcome.show()
         }
 
@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem?.title = "\(on ? "Turn Pointer Off" : "Turn Pointer On")    \(Preferences.toggleShortcut.display)"
         clearItem?.title = "Clear Drawing    \(Preferences.clearShortcut.display)"
         soundItem?.state = overlay.soundOn ? .on : .off
-        permissionItem?.isHidden = AXIsProcessTrusted()
+        permissionItem?.isHidden = ClickAccess.catcher != nil
     }
 
     private func apply(_ s: Shortcut, isToggle: Bool) -> Bool {

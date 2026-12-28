@@ -25,7 +25,26 @@ brew install --cask tinyhand
 
 Or open `TinyHand.dmg`, drag TinyHand to Applications.
 
-Allow **Accessibility** when asked. It needs that to turn your clicks into taps. TinyHand updates itself.
+On macOS 27.3 or later, TinyHand needs no permission: leave it out of **System & App Protection Override**.
+
+On older versions, allow **Accessibility** when asked. It needs that to turn your clicks into taps.
+
+TinyHand updates itself.
+
+<details>
+<summary>What's different without full access on macOS 27.3</summary>
+
+TinyHand's transparent overlay takes the clicks instead of an event tap. Taps and drawing work the same, but:
+
+- Holding **⌥** to click for real sends the app an ⌥-click. Double-tap **⇧** for plain clicks.
+- Apps don't see the pointer hover over them while the hand is on.
+- To scroll with a trackpad, hold **⌥** or double-tap **⇧** first.
+- A mouse wheel works right away, but the start of a scroll can get lost, and a click within 0.15 seconds
+  of scrolling reaches the app.
+
+If TinyHand already has full access, it keeps using it and none of this applies.
+
+</details>
 
 ## Use
 
